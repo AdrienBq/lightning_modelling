@@ -8,7 +8,9 @@ import xarray as xr
 
 from src.common_path import DATASET_PATH
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+# The demo runs on CPU: the scikit-learn, XGBoost and pyGAM wrappers need CPU
+# tensors, so the climatology reference maps stay on CPU too.
+DEVICE = torch.device("cpu")
 
 CLIMATOLOGY_PATH = DATASET_PATH / "climatology"
 
@@ -57,11 +59,9 @@ class StreamingAUC:
         bin_indices = np.digitize(y_probs, self.bin_edges) - 1
         bin_indices = np.clip(bin_indices, 0, self.n_bins - 1)
 
-        for i in range(len(y_true)):
-            if y_true[i] == 1:
-                self.pos_hist[bin_indices[i]] += 1
-            else:
-                self.neg_hist[bin_indices[i]] += 1
+        positive = y_true == 1
+        self.pos_hist += np.bincount(bin_indices[positive], minlength=self.n_bins)
+        self.neg_hist += np.bincount(bin_indices[~positive], minlength=self.n_bins)
 
     def compute(self):
         self.tpr = (
@@ -106,14 +106,15 @@ class StreamingAUC:
 
 
 class Dice(nn.Module):
-    """Streaming Dice (a.k.a. F1 / Sørensen-Dice) coefficient over a binary map.
+    """Streaming continuous Dice coefficient, as defined in the paper (Appendix).
 
-    Accumulates the intersection and the two cardinalities across batches, then
-    computes ``Dice = 2 * (I + s) / (P + T - I + s)`` where ``I`` is the
-    intersection, ``P``/``T`` the predicted/target cardinalities, and ``s`` a
-    smoothing term to avoid division by zero. Note this is the Dice coefficient,
-    not the Jaccard index (IoU): the leading factor of 2 (and the ``- I`` in the
-    denominator) is what distinguishes Dice from IoU.
+    Accumulates, across batches, the soft intersection ``I = sum(p * y)`` and the
+    cardinalities ``P = sum(p)`` (predicted probabilities) and ``T = sum(y)``
+    (binary observations), then computes
+    ``Dice = 2 * (I + s) / (P + T - I + s)``, where ``s`` is a smoothing term to
+    avoid division by zero. This is the continuous Jaccard index (soft
+    intersection over soft union) scaled by 2, so its range is ``[0, 2]``,
+    comparable to those of the other scores.
     """
 
     def __init__(self, smooth=1e-6):

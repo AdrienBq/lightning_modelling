@@ -16,7 +16,10 @@ abstract: >-
   surrounding grid cells is compared against local
   single-grid-cell models — logistic regression, generalized
   additive model, extreme gradient boosting and multi-layer
-  perceptron — using 13 years of data and leave-one-year-out
+  perceptron — and against location-aware versions of the
+  extreme gradient boosting and multi-layer perceptron, which
+  also take the latitude and longitude of the grid cell as
+  inputs, using 13 years of data and leave-one-year-out
   cross-validation.
 authors:
   - family-names: Burq
@@ -37,8 +40,8 @@ authors:
     given-names: Davide
 repository-code: 'https://github.com/AdrienBq/lightning_modelling'
 license: MIT
-version: 0.2.0
-date-released: '2026-10-27'
+version: 0.3.0
+date-released: '2026-12-18'
 keywords:
   - lightning
   - deep learning

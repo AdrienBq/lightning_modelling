@@ -5,6 +5,16 @@ import torch
 import torch.nn as nn
 from abc import ABC, abstractmethod
 
+from src.location import (
+    GRID_SHAPE,
+    LOCATION_PLAYERS,
+    N_PREDICTORS,
+    PREDICTOR_PLAYERS,
+    append_coords,
+    n_inputs,
+    remove_players,
+)
+
 
 class ConditionalVectorField(nn.Module, ABC):
     """
@@ -344,16 +354,41 @@ class Unet(ConditionalVectorField):
 
 
 class FullyConnectedNet_1d(nn.Module):
+    """Multi-layer perceptron applied to each grid cell independently.
+
+    The input maps ``(B, 5, H, W)`` are flattened to one row per grid cell, the
+    MLP predicts one logit per cell, and the Platt scaling layer turns it into a
+    probability (in eval mode, unless ``apply_recalibration=False``).
+
+    Location-aware model (MLP-loc): with ``use_location=True``, the latitude and
+    longitude of each cell (``coords``, from
+    ``src.location.get_coord_grid(metadata_json)``) are appended to the 5
+    predictors. They are stored as a buffer, so they are saved in the state dict
+    and ``load_mlp`` restores them from the checkpoint.
+
+    ``removed_features`` holds the SPVIM players to ablate (see ``src/models.py``).
+    """
+
     def __init__(self, **kwargs):
         super(FullyConnectedNet_1d, self).__init__()
         self.name = kwargs.get("name", "MLP")
         self.save_path = kwargs.get("save_path", None)
         self.recalibration_method = kwargs.get("recalibration_method", None)
         self.removed_features = kwargs.get("removed_features", [])
+        self.use_location = kwargs.get("use_location", False)
+        self.players = LOCATION_PLAYERS if self.use_location else PREDICTOR_PLAYERS
 
-        self.c = kwargs.get("c", max(1, 5 - len(self.removed_features)))
+        self.c = kwargs.get("c", n_inputs(self.removed_features, self.players))
         self.h = kwargs.get("h", 101)
         self.w = kwargs.get("w", 149)
+        if self.use_location:
+            coords = kwargs.get("coords", None)
+            if coords is None:
+                raise ValueError(
+                    "use_location needs coords = src.location.get_coord_grid(metadata_json)"
+                )
+            # buffer: saved in the state dict and moved with the model by .to(device)
+            self.register_buffer("coords", coords.clone().float())
         self.hidden_dims = kwargs.get("hidden_dims", [256])
         self.dropout = kwargs.get("dropout", 0.0)  # no dropout layer when 0
         input_dim = self.c
@@ -375,18 +410,16 @@ class FullyConnectedNet_1d(nn.Module):
         self.recalibration_layer = PlattScaling()
 
     def forward(self, x, apply_recalibration: bool = True):  # x: (batch_size, c, h, w)
-        if len(self.removed_features) > 0:
-            if len(self.removed_features) == 5:
-                x = torch.ones((x.size(0), 1, x.size(2), x.size(3)), device=x.device)
-            elif len(self.removed_features) < 5:
-                remove = torch.tensor(self.removed_features, device=x.device)
-                keep = torch.ones(x.size(1), dtype=torch.bool, device=x.device)
-                keep[remove] = False
-                x = x[:, keep, :, :]
-            else:
+        if self.use_location:
+            if x.shape[1] == N_PREDICTORS:
+                # the 5 predictors on the full grid: append the coordinates of each cell
+                x = append_coords(x, self.coords)
+            if x.shape[1] != N_PREDICTORS + 2:
                 raise ValueError(
-                    "removed_features should be a list of integers between 0 and 4"
+                    f"expected {N_PREDICTORS} predictors, or {N_PREDICTORS + 2} channels "
+                    f"with the coordinates, got {tuple(x.shape)}"
                 )
+        x = remove_players(x, self.removed_features, self.players)
         x = x.to(torch.float32)
 
         x_flat = x.permute(0, 2, 3, 1).reshape(-1, x.shape[1])
@@ -398,16 +431,36 @@ class FullyConnectedNet_1d(nn.Module):
         out = self.recalibration_layer(out)
         return out
 
+    def save_architecture(self):
+        """Write ``<name>_architecture.json`` in ``save_path``, as read by ``load_mlp``."""
+        with open(Path(self.save_path) / f"{self.name}_architecture.json", "w") as f:
+            json.dump(
+                {
+                    "hidden_dims": self.hidden_dims,
+                    "dropout": self.dropout,
+                    "removed_features": self.removed_features,
+                    "use_location": self.use_location,
+                },
+                f,
+                indent=4,
+            )
+
 
 def load_mlp(model_dir, file_name, name=None, recalibration_method="platt_scaling"):
     """Rebuild a saved MLP and load its weights, in eval mode.
 
     The hidden layers and dropout were tuned, so they are read from
     ``<file_name>_architecture.json`` next to the weights ``<file_name>.pth``.
+    ``use_location`` is read from the same file (``False`` when absent): for
+    MLP-loc, the coordinates are restored from the checkpoint.
     """
     model_dir = Path(model_dir)
+    architecture = {"removed_features": [], "use_location": False}
     with open(model_dir / f"{file_name}_architecture.json", "r") as f:
-        architecture = json.load(f)
+        architecture.update(json.load(f))
+    if architecture["use_location"]:
+        # placeholder of the coordinates buffer, overwritten by load_state_dict
+        architecture["coords"] = torch.zeros(2, *GRID_SHAPE)
     model = FullyConnectedNet_1d(
         name=name or file_name,
         save_path=None,

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lightning-modelling"
-version = "0.2.0"
+version = "0.3.0"
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.0",
@@ -27,3 +27,7 @@ dependencies = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src"]
+
+[tool.uv]
+# date the lock was resolved with (uv.lock [options]): keeps `uv sync` on the locked versions
+exclude-newer = "2026-04-29T22:00:00Z"

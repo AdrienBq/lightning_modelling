@@ -1,0 +1,9 @@
+{
+    "hidden_dims": [
+        128,
+        128
+    ],
+    "dropout": 0.23431373144224082,
+    "removed_features": [],
+    "use_location": true
+}

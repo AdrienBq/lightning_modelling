@@ -1,46 +1,111 @@
+import math
+import os
+from functools import lru_cache
+from pathlib import Path
+
 import matplotlib.pyplot as plt
 from matplotlib.colors import BoundaryNorm, ListedColormap
+import matplotlib.colors as mcolors
 import numpy as np
 import matplotlib.cm as cm
 import cartopy.crs as ccrs
+from cartopy.mpl.ticker import LongitudeFormatter
 from scipy.fft import fft2, fftshift
-import os
 import torch
 import cmocean
 
 
-class LightningPlotMultiModel:
-    """Side-by-side map comparison of observed vs per-model predicted lightning.
+# Models of the paper, in the order of the figures
+MODEL_NAMES = ["LR", "GAM", "XGB", "MLP", "XGB-loc", "MLP-loc", "U-Net"]
 
-    Given ``lightning_hours`` of shape ``(1 + n_models, H, W)`` (row 0 is the
-    observation, the rest are model predictions), builds a multi-panel Cartopy
-    figure over the study domain and annotates each panel with its RMSE. Call
-    ``.show()`` to render or ``.save()`` to write it to disk. Colours, contour
-    ``levels`` and the domain extent are configured here as constants (the map
-    extent ``[-5, 20, 30, 55]`` is lon/lat degrees, a crop of the full domain).
+# Crop of the domain shown on the maps (lon/lat degrees)
+MAP_EXTENT = [-5, 20, 30, 55]
+
+
+def whiter(color, amount=0.5):
+    """The colour mixed with white (amount 0: unchanged, 1: white)."""
+    rgb = np.array(mcolors.to_rgb(color))
+    return mcolors.to_hex(rgb + (1 - rgb) * amount)
+
+
+# Power spectrum colours: XGB and MLP take the colour of XGB-loc and MLP-loc mixed with white
+LINE_COLORS = {
+    "Observations": "#000000",
+    "LR": "#1e9684",
+    "GAM": "#4576bf",
+    "XGB": whiter("#f21111"),
+    "MLP": whiter("#e88831"),
+    "XGB-loc": "#f21111",
+    "MLP-loc": "#e88831",
+    "U-Net": "#8036a8",
+}
+
+# Layout of the event figure, in inches
+N_COLS = 4  # maps per row
+MAP_HEIGHT = 2.45  # height of a map
+GAP_X = 0.2  # between two maps of a row
+GAP_Y = 0.55  # between two rows (panel titles)
+SPECTRUM_WIDTH = 2.8
+SPECTRUM_GAP = 0.65  # between the power spectrum and the first column (latitude labels)
+COLORBAR_PAD = 0.3  # between the last column and the colour bar
+MARGIN = 1.0  # around the figure (cropped by bbox_inches="tight")
+RIGHT_SPACE = 4.5  # colour bar and its label
+PIXEL_KM = 25.0  # grid spacing used to convert the power spectrum bins to wavenumbers
+
+
+@lru_cache(maxsize=1)
+def _map_aspect():
+    """Width / height of a EuroPP map of MAP_EXTENT."""
+    fig = plt.figure()
+    ax = fig.add_subplot(projection=ccrs.EuroPP())
+    ax.set_extent(MAP_EXTENT, crs=ccrs.PlateCarree())
+    (x0, x1), (y0, y1) = ax.get_xlim(), ax.get_ylim()
+    plt.close(fig)
+    return (x1 - x0) / (y1 - y0)
+
+
+class _NoRightEdgeLongitude(LongitudeFormatter):
+    """Longitude labels without the 20°E of the right edge of the map, which would
+    touch the 5°W label of the next map."""
+
+    def __call__(self, x, pos=None):
+        return "" if np.isclose(x, 20) else super().__call__(x, pos)
+
+
+class LightningPlotMultiModel:
+    """Event figure of the paper: power spectrum and maps of observed vs predicted lightning hours.
+
+    ``lightning_hours`` has shape ``(1 + n_models, H, W)``: row 0 is the
+    observed number of lightning hours of the day, the other rows the expected
+    number of lightning hours predicted by each model, in the order of
+    ``model_names`` (default ``MODEL_NAMES``, the 7 models of the paper).
+
+    The figure has a 1-D radial power spectrum on the left (panel (a)) and the
+    maps on a grid of ``N_COLS`` columns: Observations, LR, GAM, XGB (first row),
+    MLP, XGB-loc, MLP-loc, U-Net (second row). Each model map shows its RMSE
+    against the observations if ``full_errors`` (and ``conditionned_errors``,
+    the RMSE over the cells with observed lightning) are given. Call
+    ``.show()`` to render or ``.save()`` to write it to ``save_path / file_name``.
     """
 
     def __init__(self, lightning_hours, metadata_json, title, **kwargs):
         self.lightning_hours = lightning_hours
         self.json_metadata = metadata_json
         self.plot_title = title
+        self.names = ["Observations"] + list(kwargs.get("model_names", MODEL_NAMES))
         self.save_path = kwargs.get("save_path", None)
         self.file_name = kwargs.get("file_name", "lightning_comparison.png")
         self.levels = kwargs.get("levels", None)
         self.full_errors = kwargs.get("full_errors", None)
         self.conditionned_errors = kwargs.get("conditionned_errors", None)
 
+        if len(self.lightning_hours) != len(self.names):
+            raise ValueError(
+                f"lightning_hours has {len(self.lightning_hours)} maps, expected the observations "
+                f"and one map per model of {self.names[1:]}"
+            )
         if self.levels is None:
             self.levels = np.array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
-
-        self.model_colors = [
-            "#000000",  # black
-            "#1e9684",  # cyan
-            "#4576bf",  # blue
-            "#f21111",  # red
-            "#e88831",  # orange
-            "#8036a8",  # purple
-        ]
 
         self.base_colors = [
             "#FFFFFF",
@@ -91,63 +156,75 @@ class LightningPlotMultiModel:
         self.lon = np.arange(self.min_lon, self.max_lon + self.res, self.res)
         self.lat = np.arange(self.min_lat, self.max_lat + self.res, self.res)
 
-    def _create_figure(self):
-        self.fig = plt.figure(figsize=(20, 7))
-        self.gs = self.fig.add_gridspec(
-            2, 4, width_ratios=[1, 1.3, 1.3, 1.3], height_ratios=[1, 1], wspace=0.001
-        )
-
-        self.ax1 = self.fig.add_subplot(self.gs[:, 0])
-        self.ax2 = self.fig.add_subplot(self.gs[0, 1], projection=ccrs.EuroPP())
-        self.ax3 = self.fig.add_subplot(self.gs[0, 2], projection=ccrs.EuroPP())
-        self.ax4 = self.fig.add_subplot(self.gs[0, 3], projection=ccrs.EuroPP())
-        self.ax5 = self.fig.add_subplot(self.gs[1, 1], projection=ccrs.EuroPP())
-        self.ax6 = self.fig.add_subplot(self.gs[1, 2], projection=ccrs.EuroPP())
-        self.ax7 = self.fig.add_subplot(self.gs[1, 3], projection=ccrs.EuroPP())
-        self.axes = [
-            self.ax1,
-            self.ax2,
-            self.ax3,
-            self.ax4,
-            self.ax5,
-            self.ax6,
-            self.ax7,
+    def _box(self, x, y, width, height):
+        """Inches -> figure fraction."""
+        return [
+            x / self.fig_width,
+            y / self.fig_height,
+            width / self.fig_width,
+            height / self.fig_height,
         ]
-        for i, ax in enumerate(self.axes[1:]):
-            ax.set_extent([-5, 20, 30, 55], crs=ccrs.PlateCarree())
+
+    def _create_figure(self):
+        n_maps = len(self.names)
+        n_rows = math.ceil(n_maps / N_COLS)
+        map_width = MAP_HEIGHT * _map_aspect()
+        maps_left = MARGIN + SPECTRUM_WIDTH + SPECTRUM_GAP
+        self.maps_right = maps_left + N_COLS * map_width + (N_COLS - 1) * GAP_X
+        self.maps_bottom = MARGIN
+        self.maps_top = MARGIN + n_rows * MAP_HEIGHT + (n_rows - 1) * GAP_Y
+        self.fig_width = self.maps_right + RIGHT_SPACE
+        self.fig_height = self.maps_top + MARGIN
+        self.fig = plt.figure(figsize=(self.fig_width, self.fig_height))
+
+        self.maps = []
+        for i in range(n_maps):
+            row, col = divmod(i, N_COLS)
+            x = maps_left + col * (map_width + GAP_X)
+            y = MARGIN + (n_rows - 1 - row) * (MAP_HEIGHT + GAP_Y)
+            ax = self.fig.add_axes(
+                self._box(x, y, map_width, MAP_HEIGHT), projection=ccrs.EuroPP()
+            )
+            ax.set_extent(MAP_EXTENT, crs=ccrs.PlateCarree())
             ax.coastlines()
-            # draw gridlines with labels only on the left and bottom axes
-            gls = ax.gridlines(draw_labels=True, linestyle="--", alpha=0.7)
+            # gridline labels only on the left column and on the maps with no map below
+            xformatter = _NoRightEdgeLongitude(dms=False) if col < N_COLS - 1 else None
+            gls = ax.gridlines(
+                draw_labels=True, linestyle="--", alpha=0.7, xformatter=xformatter
+            )
             gls.top_labels = False
             gls.right_labels = False
-            if i in range(3):
-                gls.bottom_labels = False
-            if i in [1, 2, 4, 5]:
-                gls.left_labels = False
-            # ax.gridlines(linestyle="--", alpha=0.7)
+            gls.bottom_labels = i + N_COLS >= n_maps
+            gls.left_labels = col == 0
             ax.set_aspect("equal")
-            # ax.add_feature(cfeature.OCEAN,facecolor=(0.5,0.5,0.5))
-            # ax.add_feature(cfeature.LAND)
-            # ax.add_feature(cfeature.BORDERS, linestyle='-', alpha=1)
+            self.maps.append(ax)
+
+        # power spectrum: top aligned with the maps, bottom above the longitude labels
+        bottom = MARGIN + 0.3
+        self.spectrum = self.fig.add_axes(
+            self._box(MARGIN, bottom, SPECTRUM_WIDTH, self.maps_top - bottom)
+        )
+        self.axes = [self.spectrum] + self.maps
+
+    def _rmse_box(self, ax, text):
+        ax.text(
+            0.05,
+            0.95,
+            text,
+            transform=ax.transAxes,
+            fontsize=14,
+            color="black",
+            ha="left",
+            va="top",
+            bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.9),
+        )
 
     def _plot(self):
         power_spectrums = []
-        models = ["Observations", "LR", "GAM", "XGB", "MLP", "U-Net"]
-        panels = [
-            "(a) 1D Power Spectrum",
-            "(b) Observations",
-            "(c) LR",
-            "(d) GAM",
-            "(e) XGB",
-            "(f) MLP",
-            "(g) U-Net",
-        ]
-
-        for i, ax in enumerate(self.axes[1:]):
+        for i, ax in enumerate(self.maps):
             lightning = self.lightning_hours[i]
-            ps = compute_1d_power_spectrum(lightning)
-            power_spectrums.append(ps)
-            pred_lightning = ax.imshow(
+            power_spectrums.append(compute_1d_power_spectrum(lightning))
+            lightning_map = ax.imshow(
                 lightning,
                 extent=self.extent,
                 origin="upper",
@@ -158,106 +235,65 @@ class LightningPlotMultiModel:
             )
             if i >= 1 and self.full_errors is not None:
                 if self.conditionned_errors is not None:
-                    error_text = f"RMSE:\n  All: {self.full_errors[i - 1]:.2f}\n  Obs>0: {self.conditionned_errors[i - 1]:.2f}"
-                    ax.text(
-                        0.05,
-                        0.95,
-                        error_text,
-                        transform=ax.transAxes,
-                        fontsize=14,
-                        color="black",
-                        ha="left",
-                        va="top",
-                        bbox=dict(
-                            boxstyle="round,pad=0.3", facecolor="white", alpha=0.9
-                        ),
+                    self._rmse_box(
+                        ax,
+                        f"RMSE:\n  All: {self.full_errors[i - 1]:.2f}\n"
+                        f"  Obs>0: {self.conditionned_errors[i - 1]:.2f}",
                     )
                 else:
-                    error_text = f"RMSE: {self.full_errors[i - 1]:.2f}"
-                    ax.text(
-                        0.05,
-                        0.95,
-                        error_text,
-                        transform=ax.transAxes,
-                        fontsize=14,
-                        color="black",
-                        ha="left",
-                        va="top",
-                        bbox=dict(
-                            boxstyle="round,pad=0.3", facecolor="white", alpha=0.9
-                        ),
-                    )
+                    self._rmse_box(ax, f"RMSE: {self.full_errors[i - 1]:.2f}")
 
-        # Use ax1's height as a reference
-        hori_pad = 0.05
-        ref_box = self.ax2.get_position()
-        ref_box.y0 -= 0.05
-        self.ax1.set_position(
-            [
-                self.ax1.get_position().x0,
-                self.ax1.get_position().y0,
-                self.ax1.get_position().width,
-                self.ax1.get_position().height - 0.04,
-            ]
+        cax = self.fig.add_axes(
+            self._box(
+                self.maps_right + COLORBAR_PAD,
+                self.maps_bottom,
+                0.3,
+                self.maps_top - self.maps_bottom,
+            )
         )
-
-        # Set all axes to match the same vertical height
-        for i, ax in enumerate(self.axes[1:4]):
-            ax.set_position(
-                [
-                    ax.get_position().x0 - i * hori_pad,
-                    ref_box.y0,
-                    ax.get_position().width,
-                    ref_box.height,
-                ]
-            )
-        for i, ax in enumerate(self.axes[4:]):
-            ax.set_position(
-                [
-                    ax.get_position().x0 - i * hori_pad,
-                    ref_box.y0 - ref_box.height - 0.03,
-                    ax.get_position().width,
-                    ref_box.height,
-                ]
-            )
-
-        # Get ax2's position in figure coordinates
-        bot_right_box = self.ax7.get_position()
-
-        # Define colorbar size and position
-        cbar_width = 0.015
-        cbar_pad = 0.02  # padding between ax2 and colorbar
-
-        cbar_x = bot_right_box.x1 + cbar_pad
-        cbar_y = bot_right_box.y0
-        cbar_height = ref_box.y0 - bot_right_box.y0 + ref_box.height
-
-        # Create colorbar axis and add the colorbar
-        cax = self.fig.add_axes([cbar_x, cbar_y, cbar_width, cbar_height])
-        cbar = self.fig.colorbar(pred_lightning, cax=cax, orientation="vertical")
+        cbar = self.fig.colorbar(lightning_map, cax=cax, orientation="vertical")
         cbar.set_label(
             "Number of hours of lightning", fontsize=20, rotation=270, labelpad=25
         )
         cbar.ax.tick_params(labelsize=16)
 
-        # L = np.sqrt((100/4)**2 + (148/4)**2) * 120
-        # lamb = L / np.arange(1, len(obs_ps) + 1)
-        for i, ps in enumerate(power_spectrums):
-            self.ax1.plot(ps, label=models[i], color=self.model_colors[i])
-        self.ax1.legend(fontsize=14, loc="lower left")
-        self.ax1.set_xlabel("Wavenumber", fontsize=16)
-        # ax3.set_xlabel('Wavelength')
-        self.ax1.set_ylabel("Power", fontsize=16)
-        self.ax1.set_yscale("log")
-        self.ax1.set_xscale("log")
-        self.ax1.set_xlim(0.8, len(power_spectrums[0]))
-        self.ax1.yaxis.grid(True, linestyle="--", alpha=0.7)
-        self.ax1.xaxis.grid(True, linestyle="--", alpha=0.7)
+        # radial bin n -> wavenumber k = 2 pi n / (diagonal of the map in km)
+        H, W = self.lightning_hours[0].shape
+        diagonal_km = np.sqrt(H**2 + W**2) * PIXEL_KM
+        k = 2 * np.pi * np.arange(len(power_spectrums[0])) / diagonal_km
+        for name, ps in zip(self.names, power_spectrums):
+            self.spectrum.plot(k, ps, label=name, color=LINE_COLORS.get(name))
+        self.spectrum.legend(
+            fontsize=14,
+            loc="lower left",
+            handlelength=1.0,
+            handletextpad=0.4,
+            borderpad=0.25,
+            labelspacing=0.2,
+            borderaxespad=0.2,
+        )
+        self.spectrum.set_xlabel("Wavenumber [km$^{-1}$]", fontsize=16)
+        self.spectrum.set_ylabel("Power", fontsize=16)
+        self.spectrum.set_yscale("log")
+        self.spectrum.set_xscale("log")
+        self.spectrum.set_xlim(2 * np.pi * 0.8 / diagonal_km, k[-1])
+        self.spectrum.yaxis.grid(True, linestyle="--", alpha=0.7)
+        self.spectrum.xaxis.grid(True, linestyle="--", alpha=0.7)
 
-        self.fig.text(0.47, 0.95, self.plot_title, fontsize=24, ha="center", va="top")
-        # self.ax1.set_title('1D Power Spectrum', fontsize=20)
-        for i, ax in enumerate(self.axes):
-            ax.set_title(panels[i], fontsize=20)
+        panels = ["(a) 1D Power Spectrum"] + [
+            f"({chr(ord('b') + i)}) {name}" for i, name in enumerate(self.names)
+        ]
+        if self.plot_title is not None:
+            self.fig.text(
+                0.5,
+                (self.maps_top + 0.8) / self.fig_height,
+                self.plot_title,
+                fontsize=16,
+                ha="center",
+                va="top",
+            )
+        for ax, panel in zip(self.axes, panels):
+            ax.set_title(panel, fontsize=20)
 
     def show(self):
         plt.show()
@@ -265,9 +301,10 @@ class LightningPlotMultiModel:
     def save(self, dpi=300):
         if self.save_path is None:
             raise ValueError("Save path is not specified.")
-        if not os.path.exists(os.path.dirname(self.save_path)):
-            os.makedirs(os.path.dirname(self.save_path))
-        self.fig.savefig(self.save_path / self.file_name, bbox_inches="tight", dpi=dpi)
+        os.makedirs(self.save_path, exist_ok=True)
+        self.fig.savefig(
+            Path(self.save_path) / self.file_name, bbox_inches="tight", dpi=dpi
+        )
         plt.close(self.fig)
 
 

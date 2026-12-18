@@ -12,19 +12,19 @@ Five channels are derived from atmospheric convective parameters computed using 
 
 - Channel 1 : Most unstable lifted index (MU_LI)
 - Channel 2 : Most unstable mixing ratio (MU_MIXR)
-- Channel 3 : Mean realative humidity between 500 and 850 hPa (RH_500850)
+- Channel 3 : Mean relative humidity between 500 and 850 hPa (RH_500850)
 - Channel 4 : Convective precipitation (cp)
 - Channel 5 : Land-sea mask (lsm)
 
-> Czernecki, B., Taszarek, M., & Szuster, P. (2025). *thunder: Computation and Visualisation of Atmospheric Convective Parameters* (R package version 1.1.5). https://bczernecki.github.io/thundeR/
+> Czernecki, B., Taszarek, M., & Szuster, P. (2025). *thundeR: Computation and Visualisation of Atmospheric Convective Parameters* (R package version 1.1.5). https://bczernecki.github.io/thundeR/
 
 **BibTeX:**
 ```bibtex
 @manual{thunder2025,
-  title  = {thunder: Computation and Visualisation of Atmospheric Convective Parameters},
+  title  = {{thundeR}: Computation and Visualisation of Atmospheric Convective Parameters},
   author = {Bartosz Czernecki and Mateusz Taszarek and Piotr Szuster},
   year   = {2025},
-  note   = {R package version 1.1.5},
+  note   = {{R} package version 1.1.5},
   url    = {https://bczernecki.github.io/thundeR/},
 }
 ```
